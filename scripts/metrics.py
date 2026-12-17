@@ -4,6 +4,7 @@ Shared metrics module for A Team.
 Append-only log: .agent-sync/metrics/YYYY-MM-DD.log
 One event per line: ISO-timestamp EVENT_TYPE [args...]
 """
+import gzip
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -44,11 +45,8 @@ def append_metric(event: str, base_dir: Path = None) -> None:
 def read_events(days: int, base_dir: Path = None) -> list[str]:
     """Read events from today and the N-1 days before it.
 
-    ``days=1`` returns today only; ``days=7`` returns today plus the 6 prior
-    days.  Events are returned in reverse-chronological order (most recent day
-    first).
-
-    Returns list of raw log lines.
+    Use the plain log for each day if present, falling back to its gzip archive.
+    Return non-empty lines in file order, starting with the most recent day.
     """
     if base_dir is None:
         base_dir = DEFAULT_BASE_DIR
@@ -57,12 +55,18 @@ def read_events(days: int, base_dir: Path = None) -> list[str]:
     for i in range(days):
         d = date.today() - timedelta(days=i)
         log_file = metrics_dir / f"{d}.log"
-        if log_file.exists():
-            with open(log_file, encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        events.append(line)
+        try:
+            stream = log_file.open(encoding="utf-8")
+        except FileNotFoundError:
+            try:
+                stream = gzip.open(log_file.with_suffix(".log.gz"), "rt", encoding="utf-8")
+            except FileNotFoundError:
+                continue
+        with stream as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    events.append(line)
     return events
 
 

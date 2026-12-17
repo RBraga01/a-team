@@ -1,3 +1,4 @@
+import gzip
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -155,3 +156,64 @@ def test_rotate_logs_keeps_recent_files(tmp_path):
     today_log.write_text("2026-06-01T09:00:00 session_start\n")
     mr.rotate_logs(base_dir=tmp_path)
     assert today_log.exists()
+
+
+def test_read_events_combines_plain_and_archived_days(tmp_path):
+    metrics_dir = tmp_path / "metrics"
+    metrics_dir.mkdir()
+    today = date.today()
+    (metrics_dir / f"{today}.log").write_text("hoje primeiro\nhoje segundo\n", encoding="utf-8")
+    archive = metrics_dir / f"{today - timedelta(days=2)}.log.gz"
+    archive.write_bytes(gzip.compress(" sessão arquivada \n\n confirmação \n".encode("utf-8")))
+    outside_window = metrics_dir / f"{today - timedelta(days=3)}.log.gz"
+    outside_window.write_bytes(gzip.compress(b"outside the requested window\n"))
+
+    assert m.read_events(3, base_dir=tmp_path) == [
+        "hoje primeiro", "hoje segundo", "sessão arquivada", "confirmação",
+    ]
+
+
+@pytest.mark.parametrize("plain_content, expected", [("live event\n", ["live event"]), ("\n", [])])
+def test_read_events_prefers_plain_log_to_archive(tmp_path, plain_content, expected):
+    metrics_dir = tmp_path / "metrics"
+    metrics_dir.mkdir()
+    today = date.today()
+    (metrics_dir / f"{today}.log").write_text(plain_content, encoding="utf-8")
+    (metrics_dir / f"{today}.log.gz").write_bytes(gzip.compress(b"archived event\n"))
+
+    assert m.read_events(1, base_dir=tmp_path) == expected
+
+
+def test_parse_events_preserves_counts_after_rotation(tmp_path):
+    metrics_dir = tmp_path / "metrics"
+    metrics_dir.mkdir()
+    day = date.today() - timedelta(days=31)
+    log = metrics_dir / f"{day}.log"
+    log.write_text(f"{day}T08:00:00 session_start\n", encoding="utf-8")
+    before = mr.parse_events(32, base_dir=tmp_path)
+    assert before["sessions"] == 1
+
+    mr.rotate_logs(base_dir=tmp_path)
+
+    assert log.with_suffix(".log.gz").is_file()
+    assert mr.parse_events(32, base_dir=tmp_path) == before
+
+
+def test_read_events_uses_archive_when_rotation_removes_plain_log(tmp_path, monkeypatch):
+    metrics_dir = tmp_path / "metrics"
+    metrics_dir.mkdir()
+    day = date.today() - timedelta(days=31)
+    log = metrics_dir / f"{day}.log"
+    event = f"{day}T08:00:00 session_start"
+    log.write_text(f"{event}\n", encoding="utf-8")
+    open_path = Path.open
+
+    def open_after_rotation(path, *args, **kwargs):
+        if path == log:
+            mr.rotate_logs(base_dir=tmp_path)
+        return open_path(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", open_after_rotation)
+        assert m.read_events(32, base_dir=tmp_path) == [event]
+    assert log.with_suffix(".log.gz").is_file()
